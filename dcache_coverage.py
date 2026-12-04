@@ -44,6 +44,7 @@ def make_coverage(env):
         'noncontiguous': lambda p: accepted(p) and sparse_mask(p.req_bits_mask.value),
         'full_line': lambda p: accepted(p) and p.req_bits_mask.value == (1 << 64) - 1,
     }, name='store_request_mask')
+
     group.add_watch_point(env.writer.bundle, {
         'completed': lambda p: p.main_pipe_hit_resp_valid.value and
                                not (p.main_pipe_hit_resp_bits_miss.value or p.main_pipe_hit_resp_bits_replay.value),
