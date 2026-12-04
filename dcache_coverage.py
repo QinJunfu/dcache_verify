@@ -26,6 +26,7 @@ def sparse_mask(mask):
 
 def make_coverage(env):
     group = CovGroup('DCache basic transactions', disable_sample_when_point_hinted=False)
+
     group.add_watch_point(env.reader.bundle, {
         'miss': lambda p: responded(p) and p.resp_bits_miss.value,
         'hit': lambda p: responded(p) and p.s2_hit.value and not p.resp_bits_replay.value,

@@ -43,6 +43,7 @@ class Channel:
         self.release = {}
         self.grants = {}
         self.next_sink = 0
+        self.release_ack_delay = 2
 
     def drive(self):
         valid = bool(self.pending and self.pending[0][0] <= self.bench.cycle)
@@ -57,8 +58,8 @@ class Channel:
             self.bus.d_bits_param.value = 0  # grant toT, sufficient for a later store
             self.bus.d_bits_data.value = data
 
-    def enqueue(self, opcode, source, sink=0, data=0):
-        self.pending.append((self.bench.cycle + 2, opcode, source, sink, data))
+    def enqueue(self, opcode, source, sink=0, data=0, delay=2):
+        self.pending.append((self.bench.cycle + delay, opcode, source, sink, data))
 
     def sample(self):
         b, env = self.bus, self.bench
@@ -93,7 +94,7 @@ class Channel:
                 env.memory[addr] = bytes(line)
                 del self.release[src, addr]
                 env.writebacks.append(addr)
-            self.enqueue(6, src)  # ReleaseAck
+            self.enqueue(6, src, delay=self.release_ack_delay)  # ReleaseAck
         self.sample_responses()
 
     def sample_responses(self):
@@ -132,9 +133,14 @@ class DCacheModel(Model):
 
 
 class DCacheEnv(Env):
-    def __init__(self):
+    def __init__(self, waveform_filename=None):
         super().__init__()
         self.dut = DUTDCacheUT()
+        if waveform_filename is not None:
+            if self.dut.GetWaveFormat() != "fst":
+                self.dut.Finish()
+                raise RuntimeError("当前 DUT 未启用 FST 波形，请在 dcache_verify 目录执行 make build。")
+            self.dut.SetWaveform(str(waveform_filename))
         # 把未使用端口也置为空闲状态，防止其他请求端口意外拉高 valid。
         for pin in vars(self.dut).values():
             if hasattr(pin, 'mIOType') and pin.mIOType == pin.In:
@@ -274,9 +280,16 @@ class StoreAgent(Agent):
             await bench.until(lambda: p.main_pipe_hit_resp_valid.value or p.replay_resp_valid.value, 'store response')
             if p.main_pipe_hit_resp_valid.value:
                 assert p.main_pipe_hit_resp_bits_id.value == bench.req_id, bench.context()
-                assert not (p.main_pipe_hit_resp_bits_replay.value or p.main_pipe_hit_resp_bits_miss.value), bench.context()
+                assert not p.main_pipe_hit_resp_bits_replay.value, bench.context()
+                # MSHR 接收的写 miss 也通过此端口确认；数据随后才回填到缓存。
+                handled_miss = p.main_pipe_hit_resp_bits_miss.value
+                grants_before = bench.acks.count(addr)
                 await bench.tick()
+                if handled_miss:
+                    await bench.until(lambda: bench.acks.count(addr) > grants_before, 'store miss GrantAck')
+                    await bench.until(lambda: bench.dut.io_mshr_store_empty.value, 'store refill completion')
                 return
             assert p.replay_resp_bits_id.value == bench.req_id, bench.context()
+            assert p.replay_resp_bits_replay.value, bench.context()
             await bench.tick()
         raise AssertionError('store never completed: ' + bench.context())

@@ -26,7 +26,7 @@ build: $(RTL_LIST)
 	rm -rf "$(BUILD_DIR)/DCacheUT.next"
 	cd "$(RTL_DIR)" && picker export DCacheUT.sv --sname DCacheUT \
 		--tdir "$(BUILD_DIR)/DCacheUT.next" --fs "$(RTL_LIST)" \
-		--lang python --sim verilator -j "$(JOBS)"
+		--lang python --sim verilator -j "$(JOBS)" -w waveform.fst
 
 	test -s "$(BUILD_DIR)/DCacheUT.next/_UT_DCacheUT.so"
 	rm -rf "$(BUILD_DIR)/DCacheUT"
