@@ -1,7 +1,7 @@
 import asyncio
 from pathlib import Path
 import toffee_test
-from toffee_test.reporter import set_func_coverage
+from toffee_test.reporter import set_func_coverage, set_line_coverage
 from bench import DCacheEnv
 
 BASE = 0x80000000
@@ -13,7 +13,12 @@ async def cache(request):
     waveform_dir = Path(__file__).resolve().parent / "build" / "waveform"
     waveform_dir.mkdir(parents=True, exist_ok=True)
     bench = DCacheEnv(waveform_filename=waveform_dir / f"{request.node.name}.fst")
+    coverage_file = None
     try:
+        if request.config.getoption("--toffee-report"):
+            report_dir = Path(request.config.option.report[0]).resolve().parent
+            coverage_file = report_dir / f"{request.node.name}.dat"
+            bench.dut.SetCoverage(str(coverage_file))
         yield bench
     finally:
         # 用例断言提前退出时，先停下 Toffee 时钟，再释放底层仿真对象。
@@ -23,6 +28,9 @@ async def cache(request):
                 await asyncio.gather(task, return_exceptions=True)
         bench.dut.Finish()
         set_func_coverage(request, bench.coverage)
+        if coverage_file is not None:
+            # DCacheUT_top.sv 是 Picker 生成的仿真外壳，统计范围只包含被测 RTL。
+            set_line_coverage(request, str(coverage_file), ignore="*/DCacheUT_top.sv")
 
 
 async def read_line(cache, addr):

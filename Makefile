@@ -9,7 +9,7 @@ run:
 	pytest -v
 
 report:
-	pytest -v test_dcache.py --toffee-report --report-dir=build/funcov --report-dump-json
+	pytest -v test_dcache.py --toffee-report --case-coverage --report-dir=build/funcov --report-dump-json
 
 # Picker 在自己的目录中编译，因此先把 RTL 清单转为绝对路径。
 $(RTL_LIST): $(RTL_DIR)/filelist.f FORCE | $(BUILD_DIR)
@@ -26,7 +26,7 @@ build: $(RTL_LIST)
 	rm -rf "$(BUILD_DIR)/DCacheUT.next"
 	cd "$(RTL_DIR)" && picker export DCacheUT.sv --sname DCacheUT \
 		--tdir "$(BUILD_DIR)/DCacheUT.next" --fs "$(RTL_LIST)" \
-		--lang python --sim verilator -j "$(JOBS)" -w waveform.fst
+		--lang python --sim verilator --coverage -V "--no-coverage --coverage-line" -j "$(JOBS)" -w waveform.fst
 
 	test -s "$(BUILD_DIR)/DCacheUT.next/_UT_DCacheUT.so"
 	rm -rf "$(BUILD_DIR)/DCacheUT"
