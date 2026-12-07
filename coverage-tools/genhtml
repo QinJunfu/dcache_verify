@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Export Verilator branch counters in the numeric format LCOV 1.14 accepts."""
+
+from collections import defaultdict
+import os
+from pathlib import Path
+import sys
+
+
+def update_branches(info):
+    branches = defaultdict(lambda: defaultdict(list))
+    for record in info.with_suffix(".dat").read_text(encoding="utf-8").splitlines():
+        if not record.startswith("C '"):
+            continue
+        metadata, count = record[3:].rsplit("' ", 1)
+        fields = dict(field.split("\x02", 1) for field in metadata.split("\x01") if field)
+        if fields.get("t") == "branch":
+            branches[fields["f"]][int(fields["l"])].append(int(count))
+
+    # Keep native line counts and write one BRDA record per actual branch point.
+    lines = info.read_text(encoding="utf-8").splitlines()
+    with info.open("w", encoding="utf-8") as output:
+        for line in lines:
+            if line.startswith(("BRDA:", "BRF:", "BRH:")):
+                continue
+            if line.startswith("SF:"):
+                file_branches = branches[line[3:]]
+            if line == "end_of_record":
+                total = hits = 0
+                for lineno, counts in sorted(file_branches.items()):
+                    for index, count in enumerate(counts):
+                        output.write(f"BRDA:{lineno},0,{index},{count}\n")
+                        total += 1
+                        hits += count > 0
+                output.write(f"BRF:{total}\nBRH:{hits}\n")
+            output.write(line + "\n")
+
+
+if __name__ == "__main__":
+    # Toffee passes the merged .info file and keeps the filtered .dat beside it.
+    for arg in sys.argv[1:]:
+        info = Path(arg)
+        if info.suffix == ".info" and info.with_suffix(".dat").is_file():
+            update_branches(info)
+    genhtml = os.environ["DCACHE_GENHTML"]
+    os.execv(genhtml, [genhtml, *sys.argv[1:]])

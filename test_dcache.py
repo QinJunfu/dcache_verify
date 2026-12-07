@@ -2,7 +2,7 @@ import asyncio
 from pathlib import Path
 import toffee_test
 from toffee_test.reporter import set_func_coverage, set_line_coverage
-from bench import DCacheEnv
+from bench import DCacheEnv, bind
 
 BASE = 0x80000000
 
@@ -55,6 +55,36 @@ async def test_masked_store(cache):
         data = bytes(b ^ 0xff for b in cache.model.expected(BASE))
         await cache.writer.store(BASE, data, mask)
         await read_line(cache, BASE)
+
+
+@toffee_test.testcase
+async def test_amoadd_d(cache):
+    await cache.reader.load(BASE, cold=True)
+    prior = cache.model.expected(BASE)
+    old_value = int.from_bytes(prior[:8], "little")
+    operand = 0x100000001
+    expected = (old_value + operand) % (1 << 64)
+
+    amo = bind(cache.dut, "io_lsu_atomics_")
+    cache.begin(BASE)
+    amo.req_bits_source.value = 2  # AMO_SOURCE
+    amo.req_bits_cmd.value = 0x08  # M_XA_ADD
+    amo.req_bits_addr.value = amo.req_bits_vaddr.value = BASE
+    amo.req_bits_word_idx.value = 0
+    amo.req_bits_amo_data.value = operand
+    amo.req_bits_amo_mask.value = 0xff  # 行首的低 8 字节
+    await cache.request(amo)
+    await cache.until(lambda: amo.resp_valid.value, "AMOADD.D response")
+    assert amo.resp_bits_source.value == 2, cache.context()
+    assert not any((amo.resp_bits_miss.value, amo.resp_bits_replay.value,
+                    amo.resp_bits_error.value)), cache.context()
+    returned = amo.resp_bits_data.value & ((1 << 64) - 1)
+    cache.compare(BASE, returned.to_bytes(8, "little"), prior[:8])
+    await cache.tick()
+
+    # 普通 load 由参考模型检查整行，包括 AMO 未修改的字节。
+    cache.model.lines[BASE] = expected.to_bytes(8, "little") + prior[8:]
+    await read_line(cache, BASE)
 
 
 async def evict_dirty_line(cache):
