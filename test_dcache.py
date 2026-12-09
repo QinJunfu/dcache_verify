@@ -1,42 +1,5 @@
-import asyncio
-from pathlib import Path
 import toffee_test
-from toffee_test.reporter import set_func_coverage, set_line_coverage
-from bench import DCacheEnv, bind
-
-BASE = 0x80000000
-
-
-# Toffee fixture 为每个带 cache 参数的用例新建环境；yield 交给用例，finally 在用例结束时关闭仿真。
-@toffee_test.fixture
-async def cache(request):
-    waveform_dir = Path(__file__).resolve().parent / "build" / "waveform"
-    waveform_dir.mkdir(parents=True, exist_ok=True)
-    bench = DCacheEnv(waveform_filename=waveform_dir / f"{request.node.name}.fst")
-    coverage_file = None
-    try:
-        if request.config.getoption("--toffee-report"):
-            report_dir = Path(request.config.option.report[0]).resolve().parent
-            coverage_file = report_dir / f"{request.node.name}.dat"
-            bench.dut.SetCoverage(str(coverage_file))
-        yield bench
-    finally:
-        # 用例断言提前退出时，先停下 Toffee 时钟，再释放底层仿真对象。
-        for task in asyncio.all_tasks():
-            if task.get_name() == "__clock_loop":
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        bench.dut.Finish()
-        set_func_coverage(request, bench.coverage)
-        if coverage_file is not None:
-            # DCacheUT_top.sv 是 Picker 生成的仿真外壳，统计范围只包含被测 RTL。
-            set_line_coverage(request, str(coverage_file), ignore="*/DCacheUT_top.sv")
-
-
-async def read_line(cache, addr):
-    # 每次读取 16 字节，从四个偏移读完一行。
-    for offset in range(0, 64, 16):
-        await cache.reader.load(addr + offset)
+from transactions import BASE, evict_dirty_line, evict_with_ack_pending, read_line
 
 
 @toffee_test.testcase
@@ -44,6 +7,37 @@ async def test_cold_refill_and_hit(cache):
     # 两个地址各自先经历一次冷读，再检查整行均可命中。
     for addr in (BASE, BASE + 64):
         await cache.reader.load(addr, cold=True)
+        await read_line(cache, addr)
+
+
+@toffee_test.testcase
+async def test_line_offsets_and_adjacent_lines(cache):
+    # 16-byte LSU 请求覆盖一行的四个对齐片段，并检查相邻行独立分配。
+    first = BASE + 64 * 8
+    second = first + 64
+    await cache.reader.load(first, cold=True)
+    await read_line(cache, first)
+    await cache.reader.load(second, cold=True)
+    await read_line(cache, second)
+
+
+@toffee_test.testcase
+async def test_store_miss_then_load(cache):
+    # 写 miss 应取得行权限并最终将写入内容安装到缓存。
+    addr = BASE + 64 * 16
+    data = bytes((0xA5 + 13 * i) & 0xff for i in range(64))
+    await cache.writer.store(addr, data, (1 << 64) - 1)
+    await read_line(cache, addr)
+
+
+@toffee_test.testcase
+async def test_repeated_partial_stores(cache):
+    addr = BASE + 64 * 24
+    await cache.reader.load(addr, cold=True)
+    for mask in (0x000000000000ffff, 0x00000000ffff0000,
+                 0x000000ff00000000, 0xff00000000000000):
+        data = bytes((0xD3 - 7 * i) & 0xff for i in range(64))
+        await cache.writer.store(addr, data, mask)
         await read_line(cache, addr)
 
 
@@ -65,7 +59,7 @@ async def test_amoadd_d(cache):
     operand = 0x100000001
     expected = (old_value + operand) % (1 << 64)
 
-    amo = bind(cache.dut, "io_lsu_atomics_")
+    amo = cache.amo
     cache.begin(BASE)
     amo.req_bits_source.value = 2  # AMO_SOURCE
     amo.req_bits_cmd.value = 0x08  # M_XA_ADD
@@ -87,23 +81,6 @@ async def test_amoadd_d(cache):
     await read_line(cache, BASE)
 
 
-async def evict_dirty_line(cache):
-    dirty = set()
-    for i in range(16):
-        # 将 i 的四位复制到两个位置，异或时抵消，使不同地址落到同一缓存组。
-        addr = BASE | (i << 16) | (i << 12)
-        await cache.reader.load(addr, cold=True)
-        await cache.writer.store(addr, bytes((19*i + 7*j + 3) & 255 for j in range(64)), (1 << 64)-1)
-        dirty.add(addr)
-        if cache.writebacks:
-            break
-    await cache.until(lambda: bool(cache.writebacks), 'dirty eviction')
-    # 使用总线上实际写回的地址重新取行，检验模拟 L2 返回更新后的数据。
-    victim = cache.writebacks[0]
-    assert victim in dirty, cache.context()
-    return victim
-
-
 @toffee_test.testcase
 async def test_dirty_replacement(cache):
     victim = await evict_dirty_line(cache)
@@ -111,15 +88,9 @@ async def test_dirty_replacement(cache):
     await read_line(cache, victim)
 
 
-async def evict_with_ack_pending(cache):
-    # 拉长 L2 的写回确认窗口，使同地址请求遇到仍有效的写回队列项。
-    for channel in cache.channels:
-        channel.release_ack_delay = 50
-    return await evict_dirty_line(cache)
-
-
 def replay_hits(cache, point_name):
-    point = next(p for p in cache.coverage.as_dict()['points'] if p['name'] == point_name)
+    points = [point for group in cache.coverage for point in group.as_dict()['points']]
+    point = next(p for p in points if p['name'] == point_name)
     return next(b['hints'] for b in point['bins'] if b['name'] == 'replay')
 
 
@@ -140,4 +111,3 @@ async def test_store_replay(cache):
     await cache.writer.store(victim, data, 0x8100800100020041)
     assert replay_hits(cache, 'store_response') > before, cache.context()
     await read_line(cache, victim)
-

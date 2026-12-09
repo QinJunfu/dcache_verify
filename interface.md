@@ -1,5 +1,7 @@
 # DCacheUT 接口与验证驱动
 
+下文的“当前环境”记录基础版两个 Agent 的实现。扩展回归的驱动、覆盖组和用例入口见新版验证计划第 3 节。[功能点与测试点映射](verify.md#3-从验证计划定位测试)
+
 `DCacheUT` 是香山 L1 数据缓存的独立仿真顶层。它封装 `DCacheWrapper`，上接 LSU，下接两组 TileLink 接口。`dcache_verify` 通过 Picker 生成的 `DUTDCacheUT` 访问 RTL 端口，由 Toffee 驱动上层请求，由 Python `Channel` 模拟下游 L2。本文的方向和位宽以当前生成的顶层为准。 [DCacheUT.scala](../XiangShan/src/test/scala/top/DCacheUT.scala) · [DCacheUT.sv](../XiangShan/build/dcache/rtl/DCacheUT.sv) · [bench.py](bench.py)
 
 ```mermaid

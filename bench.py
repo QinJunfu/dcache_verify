@@ -44,6 +44,24 @@ class Channel:
         self.grants = {}
         self.next_sink = 0
         self.release_ack_delay = 2
+        self.grant_delay = 2
+        self.beat_gap = 0
+        self.shared_reads = False
+        self.acknowledged = set()
+        self.permissions = {}
+        self.errors = {}  # address -> (denied, corrupt)
+        self.probe_acks = []
+        self.a_log = []
+        self.sources = []
+        self.aliases = {}
+        self.c_log = []
+        self.stalled = {}
+        self.violations = []
+        self.payload = {
+            lane: [(name, pin) for name, pin in vars(bench.dut).items()
+                   if name.startswith(f'l2_{index}_0_{lane}_bits_') and hasattr(pin, 'mIOType')]
+            for lane in 'abcde'
+        }
 
     def drive(self):
         valid = bool(self.pending and self.pending[0][0] <= self.bench.cycle)
@@ -55,7 +73,11 @@ class Channel:
             self.bus.d_bits_size.value = 6
             self.bus.d_bits_source.value = source
             self.bus.d_bits_sink.value = sink
-            self.bus.d_bits_param.value = 0  # grant toT, sufficient for a later store
+            self.bus.d_bits_param.value = self.permissions[sink] if opcode != 6 else 0
+            addr = self.grants.get(sink) if opcode != 6 else None
+            denied, corrupt = self.errors.get(addr, (0, 0))
+            self.bus.d_bits_denied.value = denied
+            self.bus.d_bits_corrupt.value = corrupt
             self.bus.d_bits_data.value = data
 
     def enqueue(self, opcode, source, sink=0, data=0, delay=2):
@@ -63,28 +85,39 @@ class Channel:
 
     def sample(self):
         b, env = self.bus, self.bench
-        # 模型始终拉高 A、C、E 的 ready，这三条通道采到 valid 即可在本拍完成握手。
-        if b.a_valid.value:
+        for lane, pins in self.payload.items():
+            valid = getattr(b, lane + '_valid').value
+            ready = getattr(b, lane + '_ready').value
+            if valid or lane in self.stalled:
+                bits = tuple(pin.value for _, pin in pins)
+                if lane in self.stalled:
+                    previous = self.stalled[lane]
+                    if not valid or bits != previous:
+                        changes = [(name, old, new) for (name, _), old, new in zip(pins, previous, bits)
+                                   if old != new]
+                        self.violations.append(
+                            f'{lane.upper()} changed before handshake, valid={valid}, '
+                            f'changes={changes}, {env.context()}')
+                if not ready:
+                    self.stalled[lane] = bits
+                else:
+                    self.stalled.pop(lane, None)
+        if b.a_valid.value and b.a_ready.value:
             addr, src, op = b.a_bits_address.value, b.a_bits_source.value, b.a_bits_opcode.value
             assert op in (6, 7) and b.a_bits_size.value == 6 and addr % 64 == 0, env.context()
+            assert self.index == (addr // 64) % len(env.channels), env.context()
+            self.sources.append(b.a_bits_user_reqSource.value)
+            self.a_log.append((addr, op, b.a_bits_param.value, src))
+            self.aliases[addr] = b.a_bits_user_alias.value
             env.record('A', self.index, addr, src)
             env.acquires.append(addr)
-            sink = self.next_sink
-            self.next_sink = (sink + 1) % 256
-            assert sink not in self.grants, env.context()
-            self.grants[sink] = addr
-            if op == 7:  # AcquirePerm -> Grant
-                self.enqueue(4, src, sink)
-            else:  # AcquireBlock -> two GrantData beats
-                line = env.memory.get(addr, initial_line(addr))
-                # 每个 D 数据拍传 32 字节。先发低地址部分，两拍组成一条缓存行。
-                for offset in (0, 32):
-                    self.enqueue(5, src, sink, int.from_bytes(line[offset:offset+32], 'little'))
-        if b.c_valid.value:
+            self.grant(addr, src, op, b.a_bits_param.value)
+        if b.c_valid.value and b.c_ready.value:
             addr, src, op = b.c_bits_address.value, b.c_bits_source.value, b.c_bits_opcode.value
-            assert op in (6, 7) and b.c_bits_size.value == 6, (env.context(), op, b.c_bits_size.value, addr, b.b_valid.value)
+            assert op in (4, 5, 6, 7) and b.c_bits_size.value == 6, (env.context(), op, b.c_bits_size.value, addr, b.b_valid.value)
+            assert self.index == (addr // 64) % len(env.channels), env.context()
             env.record('C', self.index, addr, src)
-            if op == 7:  # ReleaseData
+            if op in (5, 7):  # ProbeAckData or ReleaseData
                 line = self.release.setdefault((src, addr), bytearray())
                 line.extend(b.c_bits_data.value.to_bytes(32, 'little'))
                 if len(line) < 64:
@@ -93,9 +126,29 @@ class Channel:
                 env.compare(addr, bytes(line), env.model.expected(addr))
                 env.memory[addr] = bytes(line)
                 del self.release[src, addr]
-                env.writebacks.append(addr)
+                if op == 7:
+                    env.writebacks.append(addr)
+            self.c_log.append((addr, op, b.c_bits_param.value))
+            if op in (4, 5):
+                self.probe_acks.append((addr, op, b.c_bits_param.value))
+                return self.sample_responses()
             self.enqueue(6, src, delay=self.release_ack_delay)  # ReleaseAck
         self.sample_responses()
+
+    def grant(self, addr, src, op, grow):
+        sink = self.next_sink
+        self.next_sink = (sink + 1) % 256
+        assert sink not in self.grants, self.bench.context()
+        self.grants[sink] = addr
+        self.permissions[sink] = int(self.shared_reads and grow == 0)
+        if op == 7:  # AcquirePerm -> Grant
+            self.enqueue(4, src, sink, delay=self.grant_delay)
+        else:  # AcquireBlock -> two GrantData beats
+            line = self.bench.memory.get(addr, initial_line(addr))
+            # 每个 D 数据拍传 32 字节。先发低地址部分，两拍组成一条缓存行。
+            for offset in (0, 32):
+                self.enqueue(5, src, sink, int.from_bytes(line[offset:offset+32], 'little'),
+                             delay=self.grant_delay + (offset // 32) * self.beat_gap)
 
     def sample_responses(self):
         b, env = self.bus, self.bench
@@ -105,10 +158,19 @@ class Channel:
             env.record('D', self.index, self.grants.get(sink), src)
             if op == 5:
                 env.beats.append(self.grants[sink])
-        if b.e_valid.value:
-            addr = self.grants.pop(b.e_bits_sink.value)
+        if b.e_valid.value and b.e_ready.value:
+            sink = b.e_bits_sink.value
+            assert sink in self.grants and sink not in self.acknowledged, env.context()
+            self.acknowledged.add(sink)
+            addr = self.grants[sink]
             env.record('E', self.index, addr, b.e_bits_sink.value)
             env.acks.append(addr)
+        # The DUT can acknowledge the first beat. Keep the mapping until the
+        # final D beat as well, including when a gap separates the two beats.
+        for sink in tuple(self.acknowledged):
+            if not any(op in (4, 5) and target == sink for _, op, _, target, _ in self.pending):
+                del self.grants[sink], self.permissions[sink]
+                self.acknowledged.remove(sink)
 
 
 class DCacheModel(Model):
@@ -149,20 +211,34 @@ class DCacheEnv(Env):
         self.dut.InitClock('clock')
         self.reader = LoadAgent(self, bind(self.dut, 'io_lsu_load_0_'))
         self.writer = StoreAgent(self, bind(self.dut, 'io_lsu_store_'))
-        self.channels = [Channel(self, i) for i in range(2)]
+        self.amo = bind(self.dut, 'io_lsu_atomics_')
+        self.channels = [Channel(self, i) for i in range(2)
+                         if hasattr(self.dut, f'l2_{i}_0_a_valid')]
         # memory 表示下游可读到的数据，model 单独维护按写请求推算的正确值。
         self.memory = {}
         self.model = DCacheModel()
         self.attach(self.model)
         self.acquires, self.beats, self.acks, self.writebacks = [], [], [], []
+        self.loads = [self.reader.bundle] + [bind(self.dut, f'io_lsu_load_{i}_') for i in (1, 2)]
+        for port in self.loads:
+            port.resp_ready.value = 1
+        self.prefetch = bind(self.dut, 'io_prefetch_req_')
+        self.ctrl = bind(self.dut, 'ctrl_0_')
+        self.errors = []
+        self.checked = set()
+        self.spec_events = []
+        self.reservations = {}
+        self.responses = [[] for _ in self.loads]
         self.history = deque(maxlen=10)
         self.cycle = self.req_id = self.address = 0
         self.reader.bundle.resp_ready.value = 1
+        self.coverage = make_coverage(self)
         self.dut.reset.value = 1
+        for group in self.coverage:
+            group.sample()
         self.dut.Step(8)
         self.dut.reset.value = 0
         self.dut.Step(300)  # 等待复位后各组元数据初始化
-        self.coverage = make_coverage(self)
         start_clock(self.dut)
 
     def context(self):
@@ -179,11 +255,52 @@ class DCacheEnv(Env):
         for c in self.channels:
             c.drive()
         self.dut.RefreshComb()
+        # Emulate the external speculative A buffer. A resolved commit produces
+        # one manager request in the reserved slot, without a second ordinary A.
+        for lane in self.reservations:
+            d = self.dut
+            prefix = f'spec_resolve_{lane}_'
+            getattr(d, f'spec_committed_{lane}').value = (
+                getattr(d, prefix+'valid').value and getattr(d, prefix+'bits_commit').value)
+        self.dut.RefreshComb()
         # 与 L2 监视器在同一时刻采样本拍握手，随后等待时钟沿。
-        self.coverage.sample()
+        for group in self.coverage:
+            group.sample()
+        if self.dut.io_error_valid.value:
+            d = self.dut
+            self.errors.append((d.io_error_bits_paddr.value, d.io_error_bits_source_tag.value,
+                                d.io_error_bits_source_data.value, d.io_error_bits_source_l2.value))
+        for lane in range(len(self.loads)):
+            d = self.dut
+            p = self.loads[lane]
+            if p.resp_valid.value and p.resp_ready.value:
+                self.responses[lane].append((p.resp_bits_miss.value, p.resp_bits_replay.value,
+                                             p.resp_bits_data.value))
+            prefix = f'spec_resolve_{lane}_'
+            if getattr(d, prefix+'valid').value:
+                slot, pa, channel, grow, alias = self.reservations.pop(lane)
+                assert slot == getattr(d, prefix+'bits_id').value, self.context()
+                commit = getattr(d, prefix+'bits_commit').value
+                self.spec_events.append(('commit' if commit else 'cancel', lane, slot))
+                if commit:
+                    assert channel == (pa // 64) % len(self.channels)
+                    c = self.channels[channel]
+                    c.grant(pa, slot, 6, grow)
+                    c.aliases[pa] = alias
+                    self.acquires.append(pa)
+            prefix = f'spec_candidate_{lane}_'
+            if getattr(d, prefix+'valid').value and getattr(d, prefix+'ready').value:
+                assert lane not in self.reservations
+                slot = tuple(getattr(d, prefix+'bits_'+key).value for key in
+                             ('id','paddr','channel','grow','alias'))
+                self.reservations[lane] = slot
+                self.spec_events.append(('candidate', lane, slot[0]))
+        self.checked.clear()
         for c in self.channels:
             c.sample()
         await self.reader.bundle.step()
+        for lane in range(len(self.loads)):
+            getattr(self.dut, f'spec_committed_{lane}').value = 0
         self.cycle += 1
 
     async def until(self, pred, what):
@@ -223,6 +340,7 @@ class LoadAgent(Agent):
         before = (bench.acquires.count(line), bench.beats.count(line), bench.acks.count(line))
         p = self.bundle
         p.req_bits_vaddr.value = p.req_bits_vaddr_dup.value = addr
+        p.req_bits_cmd.value = 0
         p.req_bits_id.value = bench.req_id
         p.req_bits_mask.value = 0xffff
         p.is128Req.value = 1
