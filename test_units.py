@@ -1,9 +1,9 @@
 """Block-level checks for facilities absent or internal in DCacheUT."""
-from importlib import import_module
-
 import pytest
 from toffee.funcov import CovGroup
 from toffee_test.reporter import set_func_coverage
+
+from bench import load_dut_class
 
 
 class Unit:
@@ -59,8 +59,7 @@ class Unit:
 @pytest.fixture
 def block(request, waveform_path):
     unit = request.param
-    top = unit
-    dut = getattr(import_module(unit), 'DUT' + top)()
+    dut = load_dut_class(unit)()
     bench = Unit(dut, unit, waveform_path)
     try:
         yield bench

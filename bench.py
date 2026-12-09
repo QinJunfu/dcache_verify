@@ -1,4 +1,5 @@
 from collections import deque
+from importlib import import_module
 from pathlib import Path
 import sys
 import warnings
@@ -8,14 +9,21 @@ from dcache_coverage import make_coverage
 
 # 将 build/ 加入导入路径，下面的 DUTDCacheUT 由 Picker 生成。
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'build'))
-# SWIG 辅助类型缺少 __module__。仅在加载 Picker 绑定时过滤这条弃用提示。
-with warnings.catch_warnings():
-    warnings.filterwarnings(
-        "ignore",
-        message=r"^builtin type (SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute$",
-        category=DeprecationWarning,
-    )
-    from DCacheUT import DUTDCacheUT
+
+
+def load_dut_class(name):
+    # 每个 Picker 包都带有 SWIG 辅助类型。只在导入绑定期间过滤这三个类型的弃用提示。
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"^builtin type (SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute$",
+            category=DeprecationWarning,
+        )
+        module = import_module(name)
+    return getattr(module, "DUT" + name)
+
+
+DUTDCacheUT = load_dut_class("DCacheUT")
 
 
 def initial_line(address):
